@@ -8,6 +8,7 @@ import {
   RECORDING_DATA_TYPE,
   RECORDING_STATIONS,
   STANDALONE_RECORDING_CAMERAS,
+  RecordingDecoder,
   decodeRecording,
   homeBase2RecordingPath,
   homeBase3RecordingPath,
@@ -190,6 +191,55 @@ describe("recording download", () => {
     expect(out).toMatchObject({ codec: "h264", frames: 5, missingFrames: 0, durationMs: 267 });
     expect(out.fps).toBeCloseTo(4 / 0.267, 1);
     expect(out.audio).toEqual(Buffer.concat(aac));
+  });
+
+  it("emits complete decoded access units incrementally and returns the same download", () => {
+    const { eccHex, publicKey } = camera();
+    const first = randomBytes(32);
+    const second = randomBytes(32);
+    const aac = [180, 190, 170].map((n, i) => Buffer.concat([adtsHeader(n), Buffer.alloc(n, i + 1)]));
+    const frames = [
+      keyframe(first, publicKey, IDR, 0, 1_000),
+      audioFrame(first, aac[0]!),
+      plainFrame(slice(1), 1, 1_067),
+      plainFrame(slice(2), 2, 1_133),
+      keyframe(second, publicKey, IDR, 3, 1_200),
+      audioFrame(second, aac[1]!),
+      plainFrame(slice(4), 4, 1_267),
+      audioFrame(second, aac[2]!),
+    ];
+    const decoder = new RecordingDecoder(HB2, eccHex);
+    const emitted = frames.flatMap((frame) => decoder.push(frame));
+
+    expect(emitted).toEqual([
+      { kind: "video", data: IDR, timestampMs: 1_000, keyframe: true, codec: "h264" },
+      { kind: "audio", data: aac[0] },
+      { kind: "video", data: slice(1), timestampMs: 1_067, keyframe: false, codec: "h264" },
+      { kind: "video", data: slice(2), timestampMs: 1_133, keyframe: false, codec: "h264" },
+      { kind: "video", data: IDR, timestampMs: 1_200, keyframe: true, codec: "h264" },
+      { kind: "audio", data: aac[1] },
+      { kind: "video", data: slice(4), timestampMs: 1_267, keyframe: false, codec: "h264" },
+      { kind: "audio", data: aac[2] },
+    ]);
+    expect(decoder.finish()).toEqual(decodeRecording(frames, HB2, eccHex));
+  });
+
+  it("holds a split access unit until its last frame completes it, then emits it whole", () => {
+    const { eccHex, publicKey } = camera();
+    const key = randomBytes(32);
+    const head = Buffer.concat([slice(1), Buffer.alloc(64_000 - slice(1).length, 0x11)]);
+    const tail = Buffer.alloc(19, 0x22);
+    const decoder = new RecordingDecoder(HB2, eccHex);
+
+    expect(decoder.push(keyframe(key, publicKey, IDR, 0, 0))).toEqual([
+      { kind: "video", data: IDR, timestampMs: 0, keyframe: true, codec: "h264" },
+    ]);
+    expect(decoder.push(plainFrame(head, 1, 67))).toEqual([]);
+    const unit = Buffer.concat([head, tail]);
+    expect(decoder.push(plainFrame(tail, 1, 67))).toEqual([
+      { kind: "video", data: unit, timestampMs: 67, keyframe: false, codec: "h264" },
+    ]);
+    expect(decoder.finish().video).toEqual(Buffer.concat([IDR, unit]));
   });
 
   it("decodes a recording stored in the clear, keyframes and audio included, without a key", () => {
@@ -510,6 +560,33 @@ describe("recording download", () => {
       await vi.advanceTimersByTimeAsync(100);
 
       expect(await outcome).toEqual([1300, 1301]);
+      expect(session.listenerCount("data")).toBe(0);
+    });
+
+    it("calls onReceived synchronously for accepted frames and rejects at once when it throws", async () => {
+      vi.useFakeTimers();
+      const seen: number[] = [];
+      const failure = new Error("frame refused");
+      let finish: (() => void) | undefined;
+      const session = station((s) => {
+        s.emit("data", frame(1300));
+        s.emit("data", frame(1301));
+        finish = () => s.emit("data", frame(1304, { dataType: 2 }));
+      });
+      const transfer = receiveRecording(session as unknown as P2PSession, {
+        ...request,
+        onReceived: (received) => {
+          seen.push(received.commandId);
+          throw failure;
+        },
+      });
+      const settled = expect(transfer.frames).rejects.toBe(failure);
+      await vi.advanceTimersByTimeAsync(0);
+      await settled;
+      expect(seen).toEqual([1300]);
+      expect(session.listenerCount("data")).toBe(1);
+      finish!();
+      await transfer.drained;
       expect(session.listenerCount("data")).toBe(0);
     });
 

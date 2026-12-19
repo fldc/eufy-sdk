@@ -407,8 +407,29 @@ of the station's own recording archive names it and a video doorbell's push carr
 under that exact name. Downloads queue one at a time per station, and the
 transfer runs faster than real time: a 12.8 s recording took about 6 s on a HomeBase 2.
 
-A row of the station's recording archive (`history_record_info`, as `session.queryRecordPage` answers it on a
-HomeBase 2 and `eufy.readStationTable` on a HomeBase 3) names the recording by its `storage_path` and
+On a HomeBase 2, use `readStationRecordPage` to list stored recordings without opening a session yourself.
+The dates are local to the station and the end date is exclusive. For the next page, pass the oldest
+`start_time` in the previous page as `startTime` in `yyyyMMddHHmmss` form. Stop when the page is short
+or the cursor stops decreasing. See `examples/11-download-videos.ts`.
+
+`readStationRecordPage` checks the station connection before sending the query. Pass `canReconnect`
+to opt into recovery after two database timeouts. The callback can veto replacement if another client
+is streaming. The SDK protects its own streams, talkback and recording downloads. A page gets at most
+one replacement, limited to one per station per minute. `timeoutMs` bounds a single query; pass a
+`signal` to bound the entire operation. Empty pages and explicit refusals are not timeouts.
+
+<!-- typecheck: host stationSn -->
+
+```ts
+const page = await eufy.readStationRecordPage(stationSn, {
+  startDate: "20260101",
+  endDate: "20260201",
+  count: 20,
+});
+```
+
+A recording row (from `readStationRecordPage` on HomeBase 2 or the `history_record_info` table via
+`readStationTable` on HomeBase 3) names the recording by its `storage_path` and
 `cipher_id`, and the account its cipher is looked up under by `account`. A HomeBase 3 row's `storage_path` looks like
 `/zx/emmcdata/Camera02/202601/20260101120000/20260101120000.zxvideo`, and its `cipher_id` is 0. A HomeBase 2
 archive row can name a cipher id above 24 bits, which resolves through its low byte. The same derivation gives
@@ -452,6 +473,24 @@ The download is confirmed on a HomeBase 2, a HomeBase 3 and a standalone Wall Li
 `downloadRecording` is absent on a camera attached to any other station and on any other standalone camera. A transfer that ends without the station's finish frame (it went quiet, ran
 past `timeoutMs`, or reached the size ceiling) rejects with reason `incomplete` rather than returning a
 partial recording.
+
+An optional synchronous `onFrame` callback receives complete decoded access units while the station is still
+sending, before the full download resolves. Each `video` item carries one Annex-B H.264 or H.265 access unit
+annotated with `timestampMs`, `keyframe` and the `codec` once known; each `audio` item carries one whole
+AAC-LC ADTS frame. The returned `RecordingDownload` is unchanged, and a callback that throws rejects the
+download and lets the transfer drain. On a standalone S100, whose key arrives with the reply, the callback
+may receive no items and the full download still succeeds.
+
+```ts
+await cam?.downloadRecording?.({
+  recording: "20260101120000",
+  cipherId: 7,
+  onFrame: (frame) => {
+    if (frame.kind === "video") console.log(frame.data.length, frame.timestampMs, frame.keyframe, frame.codec);
+    else console.log(frame.data.length);
+  },
+});
+```
 
 ## Talkback — audio the other way
 

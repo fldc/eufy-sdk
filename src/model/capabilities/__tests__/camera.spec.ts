@@ -707,9 +707,11 @@ describe("camera capability module", () => {
         downloadRecording: async (opts) => (seen.push(opts), recording),
       };
       const { acts } = camera(ctx(), media);
-
-      await expect(acts.downloadRecording!({ recording: "20260101120000", cipherId: 1 })).resolves.toBe(recording);
-      expect(seen).toEqual([{ recording: "20260101120000", cipherId: 1 }]);
+      const onFrame = () => {};
+      await expect(acts.downloadRecording!({ recording: "20260101120000", cipherId: 1, onFrame })).resolves.toBe(
+        recording,
+      );
+      expect(seen).toEqual([{ recording: "20260101120000", cipherId: 1, onFrame }]);
     });
   });
 

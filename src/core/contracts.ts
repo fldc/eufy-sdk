@@ -233,6 +233,26 @@ export interface RecordingDownload {
 }
 
 /**
+ * One decoded item of a recording, emitted while the station is still sending it.
+ *
+ * A `video` item is one complete access unit of Annex-B H.264 or H.265; `timestampMs` is the camera's own
+ * frame stamp in milliseconds and `keyframe` is the unit's keyframe flag. `codec` names the codec once a
+ * keyframe has carried a readable parameter set. An `audio` item is one whole AAC-LC ADTS frame.
+ */
+export type RecordingOutputFrame =
+  | {
+      kind: "video";
+      data: Buffer;
+      timestampMs: number;
+      keyframe: boolean;
+      codec?: "h264" | "h265";
+    }
+  | {
+      kind: "audio";
+      data: Buffer;
+    };
+
+/**
  * How a live stream ended before its first video keyframe: the warm-up deadline elapsed, the source
  * reported an error, or the source ended on its own.
  */
@@ -1064,7 +1084,11 @@ export interface MediaProvider {
    * installed stores there rather than on internal storage, and a path that does not name this camera's
    * recording rejects `invalid-recording`. Without it the station's internal storage is asked. One download runs
    * at a time per station. Rejects with {@link RecordingDownloadError}. Optional, and absent on a camera whose
-   * station's recording download is unverified.
+   * station's recording download is unverified. With `onFrame`, each complete decoded access unit is passed to
+   * the synchronous callback as it is received, before the finish transfer completes; a callback that throws
+   * rejects the download and stops further delivery. The full download is returned as without `onFrame`. A
+   * station variant whose key is not known before its frames arrive may emit nothing and still return the full
+   * recording.
    */
   downloadRecording?(
     opts: {
@@ -1073,6 +1097,7 @@ export interface MediaProvider {
       cipherUserId?: string;
       storagePath?: string;
       timeoutMs?: number;
+      onFrame?: (frame: RecordingOutputFrame) => void;
     } & AbortableCall,
   ): Promise<RecordingDownload>;
   /**

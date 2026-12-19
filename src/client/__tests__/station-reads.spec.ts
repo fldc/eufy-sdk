@@ -34,7 +34,11 @@ function harness(opts: { signedOut?: true; session?: null; member?: Record<strin
   Object.defineProperty((eufy as unknown as { mega: object }).mega, "auth", { get: () => auth });
   const readDatabase = vi.fn().mockResolvedValue(ROWS);
   const readStorageInfo = vi.fn().mockResolvedValue(STORAGE);
-  const session = opts.session === null ? null : { readDatabase, readStorageInfo };
+  const queryRecordPage = vi.fn().mockResolvedValue([
+    { table_name: "history_record_info", payload: ROWS },
+    { table_name: "other", payload: [{ record_id: 8 }] },
+  ]);
+  const session = opts.session === null ? null : { readDatabase, readStorageInfo, queryRecordPage };
   const internals = eufy as unknown as {
     registry: { list: () => unknown[]; thingsOf: (sn: string) => unknown };
     rtc: { readTable: unknown; readImage: unknown };
@@ -42,6 +46,7 @@ function harness(opts: { signedOut?: true; session?: null; member?: Record<strin
       stationKeyOf: (sn: string) => string;
       ensureStation: (sn: string, signal?: AbortSignal) => Promise<void>;
       getSessions: () => Map<string, unknown>;
+      manager: { get: (sn: string) => unknown };
     };
   };
   // A station the signed-in member was shared: its database is queried as its owner.
@@ -62,13 +67,36 @@ function harness(opts: { signedOut?: true; session?: null; member?: Record<strin
     .spyOn(internals.rtc as { readTable: () => Promise<unknown[]> }, "readTable")
     .mockResolvedValue(ROWS);
   const rtcImage = vi.spyOn(internals.rtc as { readImage: () => Promise<Buffer> }, "readImage").mockResolvedValue(JPEG);
-  internals.p2p = {
+  Object.assign(internals.p2p, {
     stationKeyOf: (sn: string) => (sn === CAMERA ? T9000 : sn),
     ensureStation: async () => undefined,
     getSessions: () => new Map(session ? [HUB, HB3].map((sn) => [sn, session]) : []),
-  };
-  return { eufy, readDatabase, readStorageInfo, rtcTable, rtcImage };
+  });
+  vi.spyOn(internals.p2p.manager, "get").mockImplementation((sn) => internals.p2p.getSessions().get(sn));
+  return { eufy, readDatabase, readStorageInfo, rtcTable, rtcImage, queryRecordPage };
 }
+
+describe("readStationRecordPage", () => {
+  const page = { startDate: "20260101", endDate: "20260201", startTime: "20260112120000", count: 20 };
+
+  it("scopes the cursor to the station account and selects only recording rows", async () => {
+    const { eufy, queryRecordPage, readDatabase } = harness();
+    const opts = { ...page, timeoutMs: 8000, signal: new AbortController().signal };
+    expect(await eufy.readStationRecordPage(HUB, opts)).toEqual(ROWS);
+    expect(queryRecordPage).toHaveBeenCalledExactlyOnceWith({ ...opts, accountId: "ADMIN-0000" });
+    expect(readDatabase).not.toHaveBeenCalled();
+    queryRecordPage.mockResolvedValueOnce([]);
+    expect(await eufy.readStationRecordPage(HUB, page)).toEqual([]);
+    queryRecordPage.mockRejectedValueOnce(new Error("refused"));
+    await expect(eufy.readStationRecordPage(HUB, page)).rejects.toThrow("refused");
+  });
+
+  it("refuses an RTC route and a missing session", async () => {
+    const { eufy } = harness({ session: null });
+    await expect(eufy.readStationRecordPage(T9000, page)).rejects.toThrow(/not a P2P station/);
+    await expect(eufy.readStationRecordPage(HUB, page)).rejects.toThrow(/no P2P session/);
+  });
+});
 
 describe("readStationTable", () => {
   it("reads a HomeBase's table over its P2P session, scoped to the station's admin id", async () => {
