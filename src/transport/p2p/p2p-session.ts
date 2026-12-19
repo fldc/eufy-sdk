@@ -411,6 +411,14 @@ function closingBrace(text: string, start: number): number {
   return -1;
 }
 
+/** No complete table arrived before the database read deadline. A refusal is a reply, not a timeout. */
+export class DatabaseReadTimeoutError extends Error {
+  constructor(stationSn: string, table: string) {
+    super(`readDatabase: ${stationSn} sent no complete ${table}`);
+    this.name = "DatabaseReadTimeoutError";
+  }
+}
+
 /**
  * A live PPCS session. Internal transport; a host drives cameras through the capability surface.
  * @internal
@@ -1645,8 +1653,12 @@ export class P2PSession extends EventEmitter {
     endDate: string;
     startTime?: string;
     count?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<unknown[]> {
     return this.readDatabase("history_record_info", {
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
       accountId: opts.accountId,
       innerCmd: DB_QUERY.QUERY_LOCAL,
       query: {
@@ -1704,7 +1716,7 @@ export class P2PSession extends EventEmitter {
           else if (result?.rows) settle(() => resolve(result.rows!));
         };
         const timer = setTimeout(
-          () => settle(() => reject(new Error(`readDatabase: ${this.cfg.stationSn} sent no complete ${table}`))),
+          () => settle(() => reject(new DatabaseReadTimeoutError(this.cfg.stationSn, table))),
           opts.timeoutMs ?? DB_TABLE_TIMEOUT_MS,
         );
         const onAbort = (): void => settle(() => reject(new Error("readDatabase: aborted")));

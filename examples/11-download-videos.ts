@@ -35,28 +35,15 @@ async function main(): Promise<void> {
   const eufy = await loginClient({ autoRealtime: false });
   eufy.on("error", (error) => console.error(error.message));
   try {
-    const devices = await eufy.getDevices();
-    const station = devices.find((device) => device.sn === stationSn);
-    const member = (station?.raw as { member?: { admin_user_id?: string } } | undefined)?.member;
-    const accountId = member?.admin_user_id;
-    if (!accountId) throw new Error("no admin_user_id on station record");
-    await eufy.connectStation(stationSn);
-    const session = eufy.getP2pSessions().get(stationSn);
-    if (!session) throw new Error("no station session");
     const rows = new Map<number, Row>();
     let startTime = "0";
     while (rows.size < count) {
-      const reply = await session.queryRecordPage({
-        accountId,
+      const page = (await eufy.readStationRecordPage(stationSn, {
         startDate: value("--from", "20150101"),
         endDate: value("--to", endDate),
         startTime,
         count: 20,
-      });
-      const page = reply.flatMap((group) => {
-        const table = group as { table_name: string; payload: Row[] };
-        return table.table_name === "history_record_info" ? table.payload : [];
-      });
+      })) as Row[];
       for (const row of page) if (row.storage_path && row.frame_num > 0) rows.set(row.record_id, row);
       if (page.length < 20) break;
       const next = page.map((row) => row.start_time.replace(/\D/g, "")).sort()[0];

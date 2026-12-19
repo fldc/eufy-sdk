@@ -2144,6 +2144,28 @@ export class EufyMega extends EventEmitter {
   }
 
   /**
+   * One page of stored recordings from a station, without the companion tables.
+   * Dates are station-local `yyyyMMdd`, end exclusive. `startTime` is the oldest `yyyyMMddHHmmss`
+   * from the previous page, omitted for the newest page. The account is resolved as for {@link readStationTable}.
+   */
+  async readStationRecordPage(
+    stationSn: string,
+    opts: Omit<Parameters<P2PSession["queryRecordPage"]>[0], "accountId"> & {
+      /** Enables recovery after two page timeouts. A false result vetoes replacement, including a stale path. */
+      canReconnect?: () => boolean;
+    },
+  ): Promise<unknown[]> {
+    const { station, accountId, route } = await this.stationReadTarget("readStationRecordPage", stationSn);
+    if (route) throw new Error(`readStationRecordPage: ${station} is not a P2P station`);
+    const { canReconnect, ...page } = opts;
+    const groups = await this.p2p.readRecordPage(station, { ...page, accountId }, canReconnect);
+    return groups.flatMap((group) => {
+      const table = group as { table_name?: unknown; payload?: unknown } | null;
+      return table?.table_name === "history_record_info" && Array.isArray(table.payload) ? table.payload : [];
+    });
+  }
+
+  /**
    * The rows of one of a station's own tables (`history_record_info`, `person_basic_info`, …), read over
    * the transport the station speaks: the RTC data channel on an RTC route, P2P for any other
    * station. The query is the table's whole content; the rows are the station's, shaped by it.

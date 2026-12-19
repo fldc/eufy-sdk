@@ -1,5 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { getImageKey } from "../../http/decodeImageV1.js";
+import type { RecordingOutputFrame } from "../../../core/contracts.js";
 import { describe, expect, it, vi } from "vitest";
 import type { P2PRouterDeps } from "../command-router.js";
 import {
@@ -200,6 +201,79 @@ describe("recording download through the router", () => {
     expect(out.frames).toBe(2);
   });
 
+  it("passes decoded HomeBase 2 video frames to onFrame during receive, before the download resolves", async () => {
+    vi.useFakeTimers();
+    try {
+      const { media } = homeBase2();
+      const seen: RecordingOutputFrame[] = [];
+      let settled = false;
+      const download = media.downloadRecording!({
+        recording: RECORDING,
+        cipherId: CIPHER_ID,
+        onFrame: (frame) => {
+          expect(settled).toBe(false);
+          seen.push(frame);
+        },
+      });
+      void download.then(() => (settled = true));
+      await vi.advanceTimersByTimeAsync(100);
+      const out = await download;
+
+      expect(seen).toEqual([
+        { kind: "video", data: IDR, timestampMs: 0, keyframe: true, codec: "h264" },
+        { kind: "video", data: slice(1), timestampMs: 67, keyframe: false, codec: "h264" },
+      ]);
+      expect(out.video).toEqual(Buffer.concat([IDR, slice(1)]));
+      expect(out).toMatchObject({ frames: 2, missingFrames: 0, codec: "h264" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("passes decoded HomeBase 3 video and audio frames to onFrame during receive", async () => {
+    vi.useFakeTimers();
+    try {
+      const { media } = homeBase3();
+      const seen: RecordingOutputFrame[] = [];
+      const download = media.downloadRecording!({
+        recording: RECORDING,
+        cipherId: 0,
+        onFrame: (frame) => seen.push(frame),
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      await download;
+
+      expect(seen).toEqual([
+        { kind: "video", data: IDR, timestampMs: 0, keyframe: true, codec: "h264" },
+        { kind: "audio", data: adts(180, 1) },
+        { kind: "video", data: slice(1), timestampMs: 67, keyframe: false, codec: "h264" },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects with a throw from onFrame and holds the station's turn until the transfer drains", async () => {
+    const { media, sent, transfers } = homeBase2();
+    const failure = new Error("frame refused");
+    const seen: string[] = [];
+    const download = media.downloadRecording!({
+      recording: RECORDING,
+      cipherId: CIPHER_ID,
+      onFrame: (frame) => {
+        seen.push(frame.kind);
+        throw failure;
+      },
+    });
+    await expect(download).rejects.toBe(failure);
+    const next = await media.downloadRecording!({ recording: "20260101120100", cipherId: CIPHER_ID });
+
+    expect(seen).toEqual(["video"]);
+    expect(next.video).toEqual(Buffer.concat([IDR, slice(1)]));
+    expect(sent).toHaveLength(2);
+    expect(transfers.peak).toBe(1);
+  });
+
   /**
    * The request quotes `AccountDelegate.m(station)`, the cipher lookup `DefaultDownloadStrategy.getAdminUserId`'s
    * `AccountDelegate.b(camera)`: each its own record's member rule. Synthetic ids, the camera and station shared.
@@ -271,6 +345,28 @@ describe("recording download through the router", () => {
       expect(out.video).toEqual(video);
       expect(out.audio).toEqual(adts(180, 1));
       expect(out).toMatchObject({ codec: "h264", frames: 2, missingFrames: 0, durationMs: 67 });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("returns a standalone Wall Light Cam S100 recording when onFrame emits nothing", async () => {
+    vi.useFakeTimers();
+    try {
+      const { media, video } = standaloneS100();
+      const seen: RecordingOutputFrame[] = [];
+
+      const download = media.downloadRecording!({
+        recording: RECORDING,
+        cipherId: 0,
+        onFrame: (frame) => seen.push(frame),
+      });
+      await vi.advanceTimersByTimeAsync(100);
+      const out = await download;
+
+      expect(seen).toEqual([]);
+      expect(out.video).toEqual(video);
+      expect(out).toMatchObject({ frames: 2, missingFrames: 0 });
     } finally {
       vi.useRealTimers();
     }

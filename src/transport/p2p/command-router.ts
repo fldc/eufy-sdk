@@ -40,7 +40,13 @@ import { noopLogger, type Logger } from "../../core/logger.js";
 import { assertNever, isStationSerial } from "../../core/util.js";
 import { adminUserIdOf, memberAccountId } from "../../core/member.js";
 import { setTimeout as sleep } from "node:timers/promises";
-import { CONNECT_TIMEOUT_MS, P2PSession, STATION_CHANNEL, type P2PFrame } from "./p2p-session.js";
+import {
+  CONNECT_TIMEOUT_MS,
+  DatabaseReadTimeoutError,
+  P2PSession,
+  STATION_CHANNEL,
+  type P2PFrame,
+} from "./p2p-session.js";
 import { buildDirectBinaryBody, buildStringBody } from "./write-commands.js";
 import { buildDoorlockPassThrough, LOCK_CMD_ON_OFF, sealStationPayload } from "./doorlock-pass-through.js";
 import { CommandType } from "./commands.js";
@@ -67,6 +73,7 @@ import { captureSnapshotFromShared, recordClip } from "./media.js";
 import {
   RECORDING_STATIONS,
   STANDALONE_RECORDING_CAMERAS,
+  RecordingDecoder,
   decodeRecording,
   receiveRecording,
   recordingKeyframeKey,
@@ -719,6 +726,81 @@ export class P2PCommandRouter {
     }
   }
 
+  /** A closed session can still be registered until its close event is processed. */
+  private needsReplacement(session: P2PSession): boolean {
+    return session.isClosed;
+  }
+
+  /** A cached source keeps the session it was created with. Discard it before replacing that session. */
+  private async discardStationSession(parentSn: string): Promise<void> {
+    for (const key of [...this.liveSources.keys()]) {
+      if (key.startsWith(`${parentSn}:`) && !this.liveMedia.has(key)) this.dropLiveSource(key);
+    }
+    await this.manager.close(parentSn);
+  }
+
+  /** Earliest next page recovery per station, independent of the replacement session. */
+  private readonly pageRecoveryAfter = new Map<string, number>();
+
+  /**
+   * A dated page can time out even while the station's transport answers. Confirm on the same
+   * connection, then retry once on a fresh one. A stale connection replaced before the first read
+   * already spent that replacement. Never replace a session another operation has taken over.
+   */
+  async readRecordPage(
+    parentSn: string,
+    page: Parameters<P2PSession["queryRecordPage"]>[0],
+    canReconnect?: () => boolean,
+  ): Promise<unknown[]> {
+    const { signal } = page;
+    const current = () => this.manager.get(parentSn);
+    const idle = (session: P2PSession) =>
+      !signal?.aborted &&
+      current() === session &&
+      !this.recordingDownloads.has(parentSn) &&
+      ![...this.talkbacks.keys()].some((key) => key.startsWith(`${parentSn}:`)) &&
+      ![...this.liveSources].some(([key, source]) => key.startsWith(`${parentSn}:`) && source.state !== "stopped") &&
+      (canReconnect?.() ?? true);
+    const connected = async () => {
+      signal?.throwIfAborted();
+      await abortable(this.ensureStation(parentSn, signal), signal);
+      signal?.throwIfAborted();
+      const session = current();
+      if (!session) throw new Error(`readStationRecordPage: no P2P session for ${parentSn}`);
+      return session;
+    };
+    signal?.throwIfAborted();
+    const ready = () => Date.now() >= (this.pageRecoveryAfter.get(parentSn) ?? 0);
+    const reopen = async () => {
+      this.pageRecoveryAfter.set(parentSn, Date.now() + 60_000);
+      await abortable(this.discardStationSession(parentSn), signal);
+      return (await connected()).queryRecordPage(page);
+    };
+    const previous = current();
+    if (previous && this.needsReplacement(previous)) {
+      if (!ready() || !idle(previous))
+        throw new Error("readStationRecordPage: stale station session cannot be replaced");
+      return reopen();
+    }
+    const session = await connected();
+    for (const opts of [page, { ...page, timeoutMs: Math.min(page.timeoutMs ?? 3000, 3000) }]) {
+      try {
+        return await session.queryRecordPage(opts);
+      } catch (error) {
+        if (
+          !(error instanceof DatabaseReadTimeoutError) ||
+          !canReconnect ||
+          !session.isConnected ||
+          !ready() ||
+          !idle(session)
+        )
+          throw error;
+      }
+    }
+    (this.deps.logger ?? noopLogger).debug(`[p2p] ${parentSn} recording page unanswered twice — reopening`);
+    return reopen();
+  }
+
   /**
    * Open (or reuse) a station's P2P session and await its completed handshake. An optional abort only
    * stops this wait; session ownership remains with {@link SessionManager} and its normal teardown.
@@ -1006,11 +1088,13 @@ export class P2PCommandRouter {
 
   /**
    * Download one recording `station` holds for the attached camera `sn`, then decode it
-   * ({@link decodeRecording}). `station` is the entry {@link mediaProviderFor} bound. Downloads queue per
+   * ({@link RecordingDecoder}). `station` is the entry {@link mediaProviderFor} bound. Downloads queue per
    * station: the station streams one recording at a time on the camera's channel, so a download starts only
    * once the previous one has drained ({@link RecordingTransfer.drained}), even when that one's caller already
    * has its answer. An abort while waiting rejects without sending anything; an abort mid-transfer rejects at
-   * once and the station's turn is held until the transfer drains.
+   * once and the station's turn is held until the transfer drains. When `opts.onFrame` is given and the
+   * station's key is known before its frames arrive, each decoded access unit is decoded once during receive
+   * and passed to the synchronous callback; a throw there rejects the download and the transfer drains.
    */
   private async downloadRecording(
     sn: string,
@@ -1078,6 +1162,7 @@ export class P2PCommandRouter {
     if (station.sealed && !eccKey) {
       throw new RecordingDownloadError("key-unavailable", `cipher ${opts.cipherId} could not be obtained`);
     }
+    const incremental = station.keyframeHead ? undefined : new RecordingDecoder(station, eccKey);
     const transfer = receiveRecording(session, {
       path,
       accountId,
@@ -1086,15 +1171,20 @@ export class P2PCommandRouter {
       missingCode: station.missingCode,
       timeoutMs: opts.timeoutMs,
       signal: opts.signal,
+      onReceived: incremental
+        ? (frame) => {
+            const decoded = incremental.push(frame);
+            if (opts.onFrame) for (const output of decoded) opts.onFrame(output);
+          }
+        : undefined,
     });
     const stationRecord = this.recordFor(parentSn);
     const stationDid = stationRecord?.p2pDid ?? (stationRecord?.raw as { p2p_did?: string } | undefined)?.p2p_did ?? "";
     return {
       recording: transfer.frames.then(async (frames) => {
-        const keyframeKey = station.keyframeHead
-          ? recordingKeyframeKey(await transfer.reply, parentSn, stationDid)
-          : undefined;
-        if (station.keyframeHead && !keyframeKey) {
+        if (incremental) return incremental.finish();
+        const keyframeKey = recordingKeyframeKey(await transfer.reply, parentSn, stationDid);
+        if (!keyframeKey) {
           throw new RecordingDownloadError("key-unavailable", "the station named no key for the recording");
         }
         return decodeRecording(frames, station, eccKey, keyframeKey);
@@ -1695,14 +1785,11 @@ export class P2PCommandRouter {
     if (!session) {
       throw new Error(`no P2P session for ${sn} (known: ${this.manager.keys().join(", ") || "none"})`);
     }
-    if (session.isClosed && !rebuilt) {
+    if (this.needsReplacement(session) && !rebuilt) {
       (this.deps.logger ?? noopLogger).debug(`[p2p] ${parentSn} session closed — rebuilding before use`);
-      for (const key of [...this.liveSources.keys()]) {
-        if (key.startsWith(`${parentSn}:`) && !this.liveMedia.has(key)) this.dropLiveSource(key);
-      }
-      await this.manager
-        .close(parentSn)
-        .catch((error) => this.reportError(error instanceof Error ? error : new Error(String(error))));
+      await this.discardStationSession(parentSn).catch((error) =>
+        this.reportError(error instanceof Error ? error : new Error(String(error))),
+      );
       return await this.resolveSession(sn, opts, true);
     }
     const address = stationChannels(this.deps.listDevices()).get(sn)!;

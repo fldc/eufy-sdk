@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { EufyDevice } from "../../../core/types.js";
+import { DatabaseReadTimeoutError } from "../p2p-session.js";
 import type { P2PRouterDeps } from "../command-router.js";
 
 /** Every `P2PSession` the router constructed, in order — reset per test by the `beforeEach` below. */
@@ -9,6 +10,8 @@ vi.mock("../p2p-session.js", async (importOriginal) => {
   const { EventEmitter } = await import("node:events");
   class FakeP2PSession extends EventEmitter {
     isConnected = true;
+    close = vi.fn(async () => {});
+    queryRecordPage = vi.fn().mockResolvedValue([]);
     hasLevel2Key = false;
     constructor(opts: { stationSn: string; p2pDid: string; dskKey?: string }) {
       super();
@@ -124,5 +127,118 @@ describe("opening a station present in the device list", () => {
     await p2p.deviceFor(ATTACHED_SN);
 
     expect(opened.map((o) => o.p2pDid)).toEqual([STATION_DID]);
+  });
+});
+
+describe("recording page session recovery", () => {
+  const page = {
+    accountId: "member",
+    startDate: "20260101",
+    endDate: "20260201",
+    startTime: "20260112120000",
+    count: 20,
+    timeoutMs: 12000,
+  };
+  const timeout = new DatabaseReadTimeoutError(STATION_SN, "history_record_info");
+  const idle = () => true;
+
+  async function connected() {
+    const { p2p } = router([station, attached]);
+    await p2p.ensureStation(STATION_SN);
+    const session = p2p.getSessions().get(STATION_SN)!;
+    return { p2p, session, read: vi.mocked(session.queryRecordPage) };
+  }
+
+  it("replaces a stale station before the first page query", async () => {
+    const { p2p, session, read } = await connected();
+    Object.defineProperty(session, "isClosed", { value: true });
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).resolves.toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+    expect(session.close).toHaveBeenCalledTimes(1);
+    expect(p2p.getSessions().get(STATION_SN)!.queryRecordPage).toHaveBeenCalledExactlyOnceWith(page);
+  });
+
+  it("confirms two timeouts, retries the same page once and cools down across sessions", async () => {
+    const { p2p, session, read } = await connected();
+    read.mockRejectedValue(timeout);
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).resolves.toEqual([]);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(session.close).toHaveBeenCalledTimes(1);
+    const fresh = p2p.getSessions().get(STATION_SN)!;
+    expect(fresh.queryRecordPage).toHaveBeenCalledExactlyOnceWith(page);
+    vi.mocked(fresh.queryRecordPage).mockRejectedValue(timeout);
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).rejects.toBe(timeout);
+    expect(fresh.close).not.toHaveBeenCalled();
+    expect(opened).toHaveLength(2);
+  });
+
+  it("does not infer timeout from text or reconnect after an empty confirmation", async () => {
+    const { p2p, session, read } = await connected();
+    const other = new Error(timeout.message);
+    read.mockRejectedValueOnce(other).mockRejectedValueOnce(timeout).mockResolvedValueOnce([]);
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).rejects.toBe(other);
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).resolves.toEqual([]);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("leaves timeout recovery disabled without consent and never retries a failed replacement", async () => {
+    const { p2p, session, read } = await connected();
+    read.mockRejectedValue(timeout);
+    await expect(p2p.readRecordPage(STATION_SN, page)).rejects.toBe(timeout);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(session.close).not.toHaveBeenCalled();
+    vi.mocked(session.close).mockImplementationOnce(async () => {
+      await p2p.ensureStation(STATION_SN);
+      vi.mocked(p2p.getSessions().get(STATION_SN)!.queryRecordPage).mockRejectedValue(timeout);
+    });
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).rejects.toBe(timeout);
+    expect(opened).toHaveLength(2);
+    expect(p2p.getSessions().get(STATION_SN)!.queryRecordPage).toHaveBeenCalledTimes(1);
+  });
+
+  it("checks external streams again immediately before closing", async () => {
+    const { p2p, session, read } = await connected();
+    read.mockRejectedValue(timeout);
+    await expect(p2p.readRecordPage(STATION_SN, page, () => read.mock.calls.length < 2)).rejects.toBe(timeout);
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("does not interrupt a station download, live source or talkback", async () => {
+    const { p2p, session, read } = await connected();
+    const internals = p2p as unknown as {
+      recordingDownloads: Map<string, unknown>;
+      liveSources: Map<string, unknown>;
+      talkbacks: Map<string, unknown>;
+    };
+    read.mockRejectedValue(timeout);
+    for (const map of [internals.recordingDownloads, internals.liveSources, internals.talkbacks]) {
+      map.set(map === internals.recordingDownloads ? STATION_SN : `${STATION_SN}:0`, {
+        state: "running",
+        consumerCount: 1,
+      });
+      await expect(p2p.readRecordPage(STATION_SN, page, idle)).rejects.toBe(timeout);
+      map.clear();
+    }
+    expect(session.close).not.toHaveBeenCalled();
+  });
+
+  it("does not close a replacement session or recover a cancelled read", async () => {
+    const { p2p, session, read } = await connected();
+    const control = new AbortController();
+    read.mockImplementationOnce(async () => {
+      control.abort();
+      throw timeout;
+    });
+    await expect(p2p.readRecordPage(STATION_SN, { ...page, signal: control.signal }, idle)).rejects.toBe(timeout);
+    expect(session.close).not.toHaveBeenCalled();
+    read.mockImplementationOnce(async () => {
+      await p2p.closeAll();
+      await p2p.ensureStation(STATION_SN);
+      throw timeout;
+    });
+    await expect(p2p.readRecordPage(STATION_SN, page, idle)).rejects.toBe(timeout);
+    expect(p2p.getSessions().get(STATION_SN)!.close).not.toHaveBeenCalled();
   });
 });
