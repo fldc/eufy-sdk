@@ -174,6 +174,17 @@ describe("P2PSession.readDatabase", () => {
     expect(await read).toEqual([{ table_name: "history_record_info", payload: [{ record_id: 1 }] }]);
   });
 
+  it("releases a cancelled archive read before another page starts", async () => {
+    const s = session();
+    const control = new AbortController();
+    const page = { startDate: "20260101", endDate: "20260102" };
+    const read = s.queryRecordPage({ ...page, signal: control.signal });
+    control.abort(new Error("cancelled"));
+    await expect(read).rejects.toThrow("aborted");
+    expect(s.listenerCount("dbChunk")).toBe(0);
+    await expect(s.queryRecordPage({ ...page, timeoutMs: 5 })).rejects.toThrow(/no complete/);
+  });
+
   it("rejects a station refusal even if the reply includes an empty data array", async () => {
     const s = session();
     const read = s.queryRecordPage({ startDate: "20260101", endDate: "20261004" });
