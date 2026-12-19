@@ -1630,8 +1630,12 @@ export class P2PSession extends EventEmitter {
     endDate: string;
     startTime?: string;
     count?: number;
+    signal?: AbortSignal;
+    timeoutMs?: number;
   }): Promise<unknown[]> {
     return this.readDatabase("history_record_info", {
+      signal: opts.signal,
+      timeoutMs: opts.timeoutMs,
       accountId: opts.accountId,
       innerCmd: DB_QUERY.QUERY_LOCAL,
       query: {
